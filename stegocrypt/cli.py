@@ -88,13 +88,13 @@ def main(argv: list[str] | None = None) -> None:
                        decoy_password=dpw, analyse=not args.no_analyse)
             print(f"[+] hidden in {res.out_path}")
             print(f"    stealth {res.stealth}: {res.payload_bytes:,} of {res.capacity_bytes:,} bytes"
-                  + (f", decoy {res.decoy_bytes:,} bytes" if res.decoy_bytes is not None else "")
-                  + f", {_pct(res.change_rate)} of slots changed")
+                  + (f", decoy {res.decoy_bytes:,} bytes" if res.decoy_bytes is not None else ""))
+            print(f"    {_pct(res.value_change_rate)} of pixel values changed by +-1"
+                  + (f", {_pct(res.textured_share)} of them in textured areas" if res.analysis else ""))
             if res.analysis:
                 an = res.analysis
-                print(f"    RS before {_pct(max(an['before'].values()))}  after {_pct(max(an['after'].values()))}"
-                      f"  (+{_pct(an['delta'])})")
-                print("    " + VERDICT_TEXT[an["verdict"]])
+                print(f"    RS (classic LSB-flip detector): {_pct(max(an['before'].values()))} -> "
+                      f"{_pct(max(an['after'].values()))}  ({an['verdict']})")
         elif args.cmd == "reveal":
             p = reveal(args.image, _password(args.password_env, "Password", confirm=False))
             if p.kind == KIND_FILE:

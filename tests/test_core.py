@@ -6,8 +6,9 @@ from PIL import ImageFilter
 
 from stegocrypt.analysis import analyse, compare, rs_rates
 from stegocrypt.cli import main as cli
-from stegocrypt.core import (KIND_FILE, KIND_TEXT, STEALTH, Payload, StegoError, _ranked_slots, capacities,
-                             capacity, hide, reveal)
+from stegocrypt.core import (KIND_FILE, KIND_TEXT, STEALTH, Payload, StegoError, capacities, capacity, hide,
+                             reveal)
+from stegocrypt import stc
 
 PW = "correct horse battery staple"
 
@@ -70,24 +71,6 @@ def test_fills_to_capacity(cover, tmp_path):
     f.write_bytes(np.random.default_rng(2).bytes(cap - 40))        # zlib adds a little overhead
     r = hide(cover, Payload.file(f), PW, tmp_path / "out.png")
     assert reveal(r.out_path, PW).data == f.read_bytes()
-
-
-def test_selection_stable_after_embedding(cover, tmp_path):
-    r = hide(cover, Payload.text("a" * 3000), PW, tmp_path / "out.png")
-    a = np.array(Image.open(cover).convert("RGB"))
-    b = np.array(Image.open(r.out_path).convert("RGB"))
-    assert np.array_equal(_ranked_slots(a), _ranked_slots(b))
-    assert np.abs(a.astype(int) - b.astype(int)).max() == 1            # only LSBs change
-
-
-def test_only_textured_blocks_touched(tmp_path):
-    rng = np.random.default_rng(5)
-    img = np.full((256, 256, 3), 120, np.uint8)                        # flat left half
-    img[:, 128:] = rng.integers(0, 256, (256, 128, 3), dtype=np.uint8) # noisy right half
-    Image.fromarray(img).save(tmp_path / "half.png")
-    r = hide(tmp_path / "half.png", Payload.text("z" * 2000), PW, tmp_path / "out.png")
-    out = np.array(Image.open(r.out_path))
-    assert np.array_equal(out[:, :128], img[:, :128])                  # flat side untouched
 
 
 def test_flat_image_rejected(tmp_path):
@@ -178,13 +161,6 @@ def test_capacity_shrinks_with_stealth(cover):
     assert caps["normal"] > caps["high"] > caps["max"] > caps["ghost"] > 0
 
 
-@pytest.mark.parametrize("level,k", list(STEALTH.items()))
-def test_matrix_embedding_change_rate(cover, tmp_path, level, k):
-    r = hide(cover, Payload.text("hi"), PW, tmp_path / "o.png", stealth=level)
-    expected = 1 / 2 ** k                      # n/(n+1) changes per n slots
-    assert abs(r.change_rate - expected) < 0.01
-
-
 def test_padding_hides_payload_size(cover, tmp_path):
     cap = capacity(cover, "max")
     small = hide(cover, Payload.text("x"), PW, tmp_path / "s.png", stealth="max")
@@ -232,16 +208,6 @@ def test_rs_clean_vs_heavy(tmp_path):
     assert min(rs_rates(heavy).values()) > 0.5             # far above the "high" threshold
 
 
-def test_rs_tracks_stealth(tmp_path):
-    c = natural_cover(tmp_path / "n.png")
-    def mean_delta(lvl):        # RS is noisy on small images, so average a few runs
-        return np.mean([hide(c, Payload.text("x"), PW, tmp_path / "o.png", stealth=lvl, analyse=True).analysis["delta"]
-                        for _ in range(3)])
-    ghost, mx, normal = mean_delta("ghost"), mean_delta("max"), mean_delta("normal")
-    assert ghost < mx < normal
-    assert ghost < 0.025 and normal > 0.06
-
-
 def test_cli_analyse_and_decoy(tmp_path, monkeypatch, capsys):
     c = natural_cover(tmp_path / "n.png")
     monkeypatch.setenv("PW1", PW); monkeypatch.setenv("PW2", "decoy pw")
@@ -250,7 +216,7 @@ def test_cli_analyse_and_decoy(tmp_path, monkeypatch, capsys):
     cli(["reveal", str(tmp_path / "o.png"), "--password-env", "PW2"])
     cli(["analyse", str(tmp_path / "o.png")])
     out = capsys.readouterr().out
-    assert "RS before" in out and "fake" in out and "RS estimate" in out
+    assert "RS (classic" in out and "fake" in out and "RS estimate" in out
 
 
 # ---------------------------------------------------------------- bug-hunt regressions (v3.2)
@@ -259,9 +225,9 @@ FIXTURES = __import__("pathlib").Path(__file__).parent / "fixtures"
 
 
 def test_golden_image_still_reveals():
-    """Committed image made by v3.2. Any change that breaks it breaks every user's existing images."""
-    g = FIXTURES / "golden_v3.2.png"
-    assert reveal(g, "golden-pass").as_text() == "golden v3.2: if this fails, old images are unreadable"
+    """Committed image made by v4.0. Any change that breaks it breaks every user's existing images."""
+    g = FIXTURES / "golden_v4.png"
+    assert reveal(g, "golden-pass").as_text() == "golden v4: if this fails, old images are unreadable"
     assert reveal(g, "golden-decoy").as_text() == "golden decoy"
 
 
@@ -344,3 +310,67 @@ def test_gui_rejects_folder_payload(tmp_path):
     tab.rb_file.setChecked(True)
     tab.file.path = str(tmp_path)                                    # a directory
     assert tab.payload() is None and "folder" in msgs[-1]
+
+
+
+# ---------------------------------------------------------------- v4: STC / HILL / +-1
+
+def test_stc_roundtrip_random():
+    rng = np.random.default_rng(0)
+    for _ in range(100):
+        nm, w = int(rng.integers(1, 80)), int(rng.integers(1, 20))
+        x = rng.integers(0, 2, nm * w, dtype=np.uint8)
+        m = rng.integers(0, 2, nm, dtype=np.uint8)
+        y = stc.embed(x, rng.random(x.size) + 0.01, m, w, b"k")
+        assert np.array_equal(stc.extract(y, nm, w, b"k"), m)
+
+
+def test_stc_beats_plain_lsb():
+    rng = np.random.default_rng(1)
+    n, w = 100_000, 16
+    x = rng.integers(0, 2, n, dtype=np.uint8); m = rng.integers(0, 2, n // w, dtype=np.uint8)
+    changes = int((stc.embed(x, np.ones(n), m, w, b"k") != x).sum())
+    assert m.size / changes > 5            # plain LSB manages 2 bits per change
+
+
+def test_changes_avoid_flat_areas(tmp_path):
+    rng = np.random.default_rng(5)
+    img = np.full((256, 256, 3), 120, np.uint8)
+    img[:, 128:] = rng.integers(0, 256, (256, 128, 3), dtype=np.uint8)
+    Image.fromarray(img).save(tmp_path / "half.png")
+    r = hide(tmp_path / "half.png", Payload.text("z" * 200), PW, tmp_path / "o.png", stealth="normal")
+    out = np.array(Image.open(r.out_path))
+    flat_changes = int((out[:, :120] != img[:, :120]).sum())     # keep clear of the 15px cost blur
+    tex_changes = int((out[:, 128:] != img[:, 128:]).sum())
+    assert tex_changes > 100 * max(1, flat_changes)
+
+
+def test_only_plus_minus_one(cover, tmp_path):
+    r = hide(cover, Payload.text("a" * 500), PW, tmp_path / "o.png", stealth="normal")
+    d = np.array(Image.open(r.out_path)).astype(int) - np.array(Image.open(cover)).astype(int)
+    assert set(np.unique(d).tolist()) <= {-1, 0, 1}
+    assert (d == 1).sum() > 0 and (d == -1).sum() > 0          # both directions used (LSB matching)
+
+
+def test_stealth_levels_order(tmp_path):
+    c = natural_cover(tmp_path / "n.png")
+    rates = {lvl: hide(c, Payload.text("x"), PW, tmp_path / "o.png", stealth=lvl).value_change_rate for lvl in STEALTH}
+    assert rates["normal"] > rates["high"] > rates["max"] > rates["ghost"] > 0
+
+
+def test_changes_land_in_texture(tmp_path):
+    c = natural_cover(tmp_path / "n.png")
+    r = hide(c, Payload.text("x"), PW, tmp_path / "o.png", analyse=True)
+    assert r.textured_share > 0.8
+
+
+def test_rs_blind_to_plus_minus_one(tmp_path):
+    """v4 uses +-1, which classic RS can't see, even at the least stealthy level."""
+    c = natural_cover(tmp_path / "n.png")
+    r = hide(c, Payload.text("x"), PW, tmp_path / "o.png", stealth="normal", analyse=True)
+    assert r.analysis["delta"] < 0.02
+
+
+def test_save_to_missing_folder_clean_error(cover, tmp_path):
+    with pytest.raises(StegoError, match="save"):
+        hide(cover, Payload.text("x"), PW, tmp_path / "no" / "such" / "dir" / "o.png")

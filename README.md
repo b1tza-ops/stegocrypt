@@ -1,15 +1,15 @@
-# StegoCrypt v3.2
+# StegoCrypt v4
 
-Hide encrypted messages and files inside images, and check how detectable the result is.
+Content-adaptive steganography: hide encrypted messages and files inside images, changing as few
+pixels as possible, in the places they're least likely to be noticed.
 
-- **AES-256-GCM** authenticated encryption, with the key derived by **Argon2id** (3 passes, 64 MiB)
-- **DCT-energy pixel selection**: only the busiest half of the image is ever touched
-- **Matrix embedding** (Hamming codes): the same data with far fewer changed pixels
-- **Constant footprint**: the image always looks equally full, whether it holds 10 bytes or the maximum
-- **Plausible deniability**: an optional decoy message with its own password, which is indistinguishable from an image without one
-- **Built-in steganalysis**: RS analysis on every output, plus an "Analyse" button for any image
-- **No magic header**: without a password, nothing marks the image as carrying data
-- Drag-and-drop **GUI** (PySide6) and a scriptable **CLI**
+- **Syndrome-trellis codes (STC)**, the coding method behind modern adaptive steganography (HUGO, WOW, HILL). They give 5–7 message bits per changed pixel, vs 2 for plain LSB.
+- **HILL cost function**: every pixel value gets a "how suspicious would a change be here" cost, and the trellis coder finds the cheapest set of changes. About 90% of changes land in noisy texture; smooth areas are left almost untouched.
+- **±1 embedding** (LSB matching) instead of bit flipping, which defeats the RS, SPA and chi-square family of detectors
+- **AES-256-GCM** encryption with **Argon2id** key derivation
+- **Constant footprint**: every image carries a full frame, so payload size doesn't show
+- **Plausible deniability**: an optional decoy message with its own password, indistinguishable from an image without one
+- **No magic header**, **drag-and-drop GUI** (PySide6) and a **CLI**
 
 ## Install
 
@@ -26,35 +26,39 @@ stegocrypt-gui                # or: python -m stegocrypt
 
 ```bash
 stegocrypt capacity photo.jpg
-stegocrypt hide photo.jpg -t "meet at 0300" -o out.png                  # default stealth: ghost
+stegocrypt hide photo.jpg -t "meet at 0300" -o out.png                  # default stealth: max
 stegocrypt hide photo.jpg -f secret.zip -o out.png -s normal            # more room, less stealth
 stegocrypt hide photo.jpg -t "real plans" --decoy-text "shopping list" -o out.png
 stegocrypt reveal out.png                 # whichever password you type decides what comes out
-stegocrypt analyse suspicious.png         # RS steganalysis on any image
+stegocrypt analyse suspicious.png         # RS check for classic LSB-flip embedding
 ```
 Passwords are prompted, never passed as arguments. For scripts: `--password-env VAR` and `--decoy-password-env VAR`.
 
 ## Stealth levels
 
-| Level | Code | Bits changed | Capacity (1080p photo, per message) | RS result* |
-|---|---|---|---|---|
-| ghost (default) | Hamming(63,6) | ~1.6% | ~18 KB | low |
-| max | Hamming(31,5) | ~3.1% | ~31 KB | low–moderate |
-| high | Hamming(15,4) | ~6.3% | ~52 KB | moderate |
-| normal | Hamming(7,3) | ~12.5% | ~83 KB | high |
+Stealth = relative payload: how many message bits each pixel value carries.
 
-\*Measured increase in RS-estimated embedding rate on test images. Your photos will vary; the app measures every output.
+| Level | Bits per value | Capacity per message (1080p) | Pixel values changed* |
+|---|---|---|---|
+| normal | 1/4 | ~95 KB | ~4% |
+| high | 1/8 | ~47 KB | ~1.7% |
+| **max** (default) | 1/16 | ~24 KB | ~1% |
+| ghost | 1/32 | ~12 KB | ~0.4% |
+
+\*Measured on test images; each change is ±1 on one colour value. Changes cluster in texture. The app reports both numbers for every image you make.
 
 ## How it works
 
 1. The payload (text, or a file plus its filename) is packed and zlib-compressed.
-2. A random 16-byte salt and your password go through Argon2id, giving 64 bytes: a 256-bit AES key and a 256-bit shuffle seed.
-3. The payload is encrypted with AES-256-GCM. The salt, length and stealth level are authenticated as AAD.
-4. The image is split into 8×8 blocks, ranked by the **AC energy of each block's DCT**. Thanks to Parseval's theorem this is computed exactly in integers (`Σx² − (Σx)²/64`), so the ranking is identical on every machine. Ranking ignores LSBs, so embedding can't change it. Only the top half of blocks is used.
-5. The salt goes into the highest-energy block. Every other usable slot is split into **two equal regions**.
-6. The real message goes into a **randomly chosen** region; the decoy, or pure random padding, fills the other. Each region is read in an order shuffled by its own password, and is **always completely filled**: `nonce | length | ciphertext | random padding`.
-7. Bits are written with **matrix embedding**: k message bits per group of 2^k − 1 pixels, changing at most one pixel per group.
-8. Reveal derives the key once, then tries both regions at every stealth level. Only the right password and region passes the GCM check.
+2. A random 16-byte salt and your password go through Argon2id, giving a 256-bit AES key and a 256-bit secret seed.
+3. The payload is encrypted with AES-256-GCM. The salt, length and stealth level are authenticated.
+4. Every R, G and B value in the image is a slot. Each gets a **HILL cost**: a KB high-pass filter, then 3×3 averaging of the absolute residual, inverted, then a 15×15 spread. Noisy texture is cheap; smooth sky and walls are very expensive.
+5. Slots are put in a public order. The salt is STC-embedded first, then the rest is split into **two regions** by a salt-keyed shuffle.
+6. The real message goes into a **random** region and the decoy, or pure random padding, into the other. Each region is read in its password's secret order, with its own secret code, and is always completely filled: `nonce | length | ciphertext | random padding`.
+7. The **trellis coder** (Viterbi over 128 states) finds the LSB pattern that encodes the frame at the lowest total cost. Each needed change is applied as **+1 or −1** at random.
+8. Reveal only needs the LSBs, never the costs. It reads the salt, derives the key, and tries both regions at every stealth level until the GCM tag checks out.
+
+The receiver never needs the cost map, so the cost function can be improved in future versions without breaking existing images.
 
 ## Deniability: what it does and doesn't do
 
@@ -63,10 +67,12 @@ Every image has two full regions of random-looking data, whether or not a decoy 
 ## Limits (read these)
 
 - **Share the PNG as a file.** Anything that resizes or recompresses it (WhatsApp, Instagram, Discord previews, screenshots) destroys the data.
-- **Your password is the security.** Anyone with the image can guess passwords offline. Argon2id slows that down a lot; a weak password still falls.
-- **RS "low" doesn't mean undetectable.** RS is a classic detector. Modern machine-learning steganalysis is stronger, especially with access to many of your images. Ghost level plus a busy, high-resolution photo is your best bet.
-- **Fixed footprint costs capacity.** Each message gets half the space, and padding always fills the rest. That's the price of not leaking size or decoy existence.
-- v3.2 changed the image format (portable shuffle). Images from v3.0/v3.1 need the version that made them. From v3.2 on, a committed golden image in the tests guards the format.
+- **Your password is the security.** Anyone with the image can guess passwords offline. Argon2id slows that a lot; a weak password still falls.
+- **Detectability is about payload size.** At 1/16 bit per value, STC + HILL is in the range that research-grade ML detectors (SRM + ensemble classifiers) struggle with, but "struggle" isn't "can't". Less payload, a bigger image and a noisier photo all help. Cartoons, screenshots and heavily compressed JPEGs are poor covers.
+- **The RS check is now a sanity check, not a verdict.** RS detects bit flipping; v4 doesn't flip bits, so RS will read low at every level. The numbers that matter are the change rate and how much of it landed in texture.
+- **Fixed footprint costs capacity.** Each message gets half the image, and padding always fills the rest.
+- **Format history:** v4 isn't readable by v3.x and vice versa. A committed golden image in the tests guards the v4 format.
+- First run compiles the trellis coder with Numba (about a second); after that it's cached.
 
 ## Develop
 

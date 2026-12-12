@@ -150,10 +150,10 @@ def password_field(placeholder: str) -> QLineEdit:
 # ------------------------------------------------------------------ Hide tab
 
 STEALTH_LABELS = {
-    "ghost": "Ghost: ~1.6% of bits changed (stealthiest)",
-    "max": "Max: ~3.1% changed",
-    "high": "High: ~6.3% changed",
-    "normal": "Normal: ~12.5% changed (most capacity)",
+    "ghost": "Ghost: 1/32 bit per value (stealthiest)",
+    "max": "Max: 1/16 bit per value (recommended)",
+    "high": "High: 1/8 bit per value",
+    "normal": "Normal: 1/4 bit per value (most capacity)",
 }
 
 
@@ -346,15 +346,17 @@ class HideTab(QWidget):
 
     def done(self, r):
         an = r.analysis
-        self.status(f"Saved {r.out_path.name}. {pct(r.change_rate)} of bits changed, detectability {an['verdict']}.")
+        self.status(f"Saved {r.out_path.name}. {pct(r.value_change_rate)} of pixel values changed, "
+                    f"{pct(r.textured_share)} of them in textured areas.")
         for w in (self.pw, self.pw2, self.dpw, self.dpw2):
             w.clear()
         before, after = max(an["before"].values()), max(an["after"].values())
         QMessageBox.information(self, "Done",
             f"Hidden in:\n{r.out_path}\n\n"
-            f"Stealth: {r.stealth}  ·  {pct(r.change_rate)} of usable bits changed\n"
+            f"Stealth: {r.stealth}\n"
+            f"{pct(r.value_change_rate)} of pixel values changed by ±1, {pct(r.textured_share)} of them in textured areas\n"
             + (f"Decoy: {human(r.decoy_bytes)} in the other region\n" if r.decoy_bytes is not None else "")
-            + f"\nSteganalysis (RS): {pct(before)} before → {pct(after)} after\n{VERDICT_TEXT[an['verdict']]}\n\n"
+            + f"\nClassic RS detector: {pct(before)} before → {pct(after)} after ({an['verdict']})\n\n"
             "Share the PNG as a file. Re-saving, resizing or sending it through apps that compress images destroys the data.")
 
     def failed(self, msg: str):
@@ -459,7 +461,7 @@ class Main(QMainWindow):
         head = QHBoxLayout()
         logo = QLabel("◆"); logo.setStyleSheet("color:#ff3b30;font-size:20px;")
         name = QLabel("StegoCrypt"); name.setStyleSheet("font-size:24px;font-weight:700;")
-        sub = label("AES-256-GCM  ·  Argon2id  ·  DCT-energy selection  ·  matrix embedding", "muted"); sub.setWordWrap(False)
+        sub = label("AES-256-GCM  ·  Argon2id  ·  syndrome-trellis codes  ·  HILL costs  ·  ±1 embedding", "muted"); sub.setWordWrap(False)
         head.addWidget(logo); head.addWidget(name); head.addSpacing(10); head.addWidget(sub); head.addStretch()
         v.addLayout(head)
 

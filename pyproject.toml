@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stegocrypt"
-version = "3.2.0"
-description = "Hide AES-256-GCM encrypted messages and files inside images: DCT-energy selection, matrix embedding, decoy passwords, built-in steganalysis."
+version = "4.0.0"
+description = "Content-adaptive steganography: syndrome-trellis codes, HILL costs, +-1 embedding, AES-256-GCM, decoy passwords."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "b1tza" }]
 requires-python = ">=3.10"
-dependencies = ["numpy>=1.24", "pillow>=10", "cryptography>=42", "argon2-cffi>=23"]
+dependencies = ["numpy>=1.24", "pillow>=10", "cryptography>=42", "argon2-cffi>=23", "numba>=0.59"]
 
 [project.optional-dependencies]
 gui = ["PySide6>=6.5"]
