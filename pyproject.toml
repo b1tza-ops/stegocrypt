@@ -24,3 +24,6 @@ stegocrypt-gui = "stegocrypt.gui:main"
 
 [tool.setuptools]
 packages = ["stegocrypt"]
+
+[tool.bandit]
+exclude_dirs = ["tests", ".venv", "build", "dist"]
