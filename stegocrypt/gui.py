@@ -6,12 +6,13 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QFont, QGuiApplication, QIcon, QPixmap
-from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QFileDialog, QFrame, QGridLayout,
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit,
                                QProgressBar, QPushButton, QRadioButton, QSizePolicy, QStackedWidget, QTabWidget,
                                QVBoxLayout, QWidget)
 
-from .core import KIND_FILE, VERSION, Payload, StegoError, capacity, hide, packed_size, reveal
+from .analysis import VERDICT_TEXT, analyse
+from .core import DEFAULT_STEALTH, KIND_FILE, STEALTH, VERSION, Payload, StegoError, capacities, hide, packed_size, reveal
 
 IMG_FILTER = "Images (*.png *.jpg *.jpeg *.bmp *.webp *.tif *.tiff);;All files (*)"
 
@@ -37,6 +38,8 @@ QPushButton#primary { background: #ff3b30; border-color: #ff3b30; color: white; 
 QPushButton#primary:hover { background: #ff5148; }
 QPushButton:disabled { background: #161b23; color: #5a6575; border-color: #1f2733; }
 QRadioButton, QCheckBox { spacing: 8px; color: #c4cdd9; }
+QComboBox { background: #0d1015; border: 1px solid #263040; border-radius: 8px; padding: 7px 10px; }
+QComboBox QAbstractItemView { background: #141922; selection-background-color: #ff3b30; }
 QProgressBar { background: #0d1015; border: 1px solid #263040; border-radius: 6px; height: 12px; text-align: center; }
 QProgressBar::chunk { background: #8fd3ff; border-radius: 5px; }
 QProgressBar[over="true"]::chunk { background: #ff3b30; }
@@ -145,11 +148,24 @@ def password_field(placeholder: str) -> QLineEdit:
 
 # ------------------------------------------------------------------ Hide tab
 
+STEALTH_LABELS = {
+    "ghost": "Ghost: ~1.6% of bits changed (stealthiest)",
+    "max": "Max: ~3.1% changed",
+    "high": "High: ~6.3% changed",
+    "normal": "Normal: ~12.5% changed (most capacity)",
+}
+
+
+def pct(x: float) -> str:
+    return f"{x * 100:.1f}%"
+
+
 class HideTab(QWidget):
     def __init__(self, pool: QThreadPool, status):
         super().__init__()
         self.pool, self.status = pool, status
-        self.cap: int | None = None
+        self.caps: dict[str, int] | None = None
+        self.need = self.need_decoy = 0
 
         self.cover = DropZone("Drop a cover image here\nor click to browse\n\nBusy photos hide data best")
         self.cover.picked.connect(self.on_cover)
@@ -163,8 +179,15 @@ class HideTab(QWidget):
 
         self.text = QPlainTextEdit(); self.text.setPlaceholderText("Type the secret message…")
         self.file = DropZone("Drop any file to hide\nor click to browse", images_only=False)
-        self.file.setMinimumHeight(140)
+        self.file.setMinimumHeight(120)
         self.stack = QStackedWidget(); self.stack.addWidget(self.text); self.stack.addWidget(self.file)
+
+        self.stealth = QComboBox()
+        for key in ("ghost", "max", "high", "normal"):
+            self.stealth.addItem(STEALTH_LABELS[key], key)
+        self.stealth.setCurrentIndex(self.stealth.findData(DEFAULT_STEALTH))
+        self.stealth.currentIndexChanged.connect(self.update_meter)
+        srow = QHBoxLayout(); srow.addWidget(label("Stealth", "muted")); srow.addWidget(self.stealth, 1)
 
         self.debounce = QTimer(self, singleShot=True, interval=250, timeout=self.update_meter)
         self.text.textChanged.connect(self.debounce.start)
@@ -173,22 +196,42 @@ class HideTab(QWidget):
         self.meter = QProgressBar(); self.meter.setTextVisible(False); self.meter.setRange(0, 1000)
         self.meter_lbl = label("Capacity: choose a cover image", "hint")
 
+        # passwords + decoy
         self.pw, self.pw2 = password_field("Password"), password_field("Confirm password")
         self.show_pw = QCheckBox("Show")
-        self.show_pw.toggled.connect(lambda on: [w.setEchoMode(QLineEdit.Normal if on else QLineEdit.Password) for w in (self.pw, self.pw2)])
-        self.pw_hint = label("Use a long passphrase — the key is derived with Argon2id.", "hint")
-        for w in (self.pw, self.pw2): w.textChanged.connect(self.validate)
         pwrow = QHBoxLayout(); pwrow.addWidget(self.pw); pwrow.addWidget(self.pw2); pwrow.addWidget(self.show_pw)
+        self.pw_hint = label("", "hint")
+
+        self.use_decoy = QCheckBox("Add a decoy message, revealed by a different password")
+        self.decoy_box = QWidget()
+        dv = QVBoxLayout(self.decoy_box); dv.setContentsMargins(0, 0, 0, 0); dv.setSpacing(8)
+        self.decoy_text = QPlainTextEdit(); self.decoy_text.setPlaceholderText("Something harmless to hand over under pressure…")
+        self.decoy_text.setMaximumHeight(70)
+        self.dpw, self.dpw2 = password_field("Decoy password"), password_field("Confirm decoy password")
+        drow = QHBoxLayout(); drow.addWidget(self.dpw); drow.addWidget(self.dpw2)
+        dv.addWidget(self.decoy_text); dv.addLayout(drow)
+        self.decoy_box.setVisible(False)
+        self.use_decoy.toggled.connect(lambda on: (self.decoy_box.setVisible(on), self.update_meter()))
+        self.decoy_text.textChanged.connect(self.debounce.start)
+
+        self.show_pw.toggled.connect(lambda on: [w.setEchoMode(QLineEdit.Normal if on else QLineEdit.Password)
+                                                 for w in (self.pw, self.pw2, self.dpw, self.dpw2)])
+        for w in (self.pw, self.pw2, self.dpw, self.dpw2):
+            w.textChanged.connect(self.validate)
 
         self.go = QPushButton("Hide && save as PNG…"); self.go.setObjectName("primary"); self.go.setEnabled(False)
         self.go.clicked.connect(self.run)
 
         left = QVBoxLayout(); left.addWidget(card(label("1 · Cover image", "title"), self.cover, self.cover_info), 1)
         right = QVBoxLayout()
-        right.addWidget(card(label("2 · What to hide", "title"), mode, self.stack, self.meter, self.meter_lbl), 1)
-        right.addWidget(card(label("3 · Password", "title"), pwrow, self.pw_hint, self.go))
+        right.addWidget(card(label("2 · What to hide", "title"), mode, self.stack, srow, self.meter, self.meter_lbl), 1)
+        right.addWidget(card(label("3 · Password", "title"), pwrow, self.pw_hint, self.use_decoy, self.decoy_box, self.go))
         h = QHBoxLayout(self); h.setContentsMargins(0, 12, 0, 0); h.setSpacing(16)
         h.addLayout(left, 5); h.addLayout(right, 6)
+        self.validate()
+
+    def level(self) -> str:
+        return self.stealth.currentData()
 
     def payload(self) -> Payload | None:
         if self.rb_text.isChecked():
@@ -196,67 +239,105 @@ class HideTab(QWidget):
             return Payload.text(t) if t else None
         return Payload.file(self.file.path) if self.file.path else None
 
+    def decoy(self) -> Payload | None:
+        if not self.use_decoy.isChecked():
+            return None
+        t = self.decoy_text.toPlainText()
+        return Payload.text(t) if t else None
+
     def on_mode(self):
         self.stack.setCurrentIndex(0 if self.rb_text.isChecked() else 1)
         self.update_meter()
 
     def on_cover(self, path: str):
-        self.cap = None
+        self.caps = None
         self.cover_info.setText("Measuring capacity…")
-        t = Task(capacity, path)
-        t.sig.done.connect(self.got_cap)
+        t = Task(capacities, path)
+        t.sig.done.connect(self.got_caps)
         t.sig.failed.connect(lambda m: (self.cover_info.setText(m), self.validate()))
         self.pool.start(t)
 
-    def got_cap(self, cap: int):
-        self.cap = cap
-        p = Path(self.cover.path)
-        self.cover_info.setText(f"{p.name}  ·  holds up to {human(cap)} (compressed)")
+    def got_caps(self, caps: dict):
+        self.caps = caps
+        self.cover_info.setText(f"{Path(self.cover.path).name}  ·  per message: "
+                                + "  ".join(f"{k} {human(caps[k])}" for k in ("ghost", "max", "high", "normal")))
         self.update_meter()
 
     def update_meter(self):
-        p = self.payload()
-        need = packed_size(p) if p else 0
-        self.need = need
-        if self.cap is None:
+        p, d = self.payload(), self.decoy()
+        self.need = packed_size(p) if p else 0
+        self.need_decoy = packed_size(d) if d else 0
+        biggest = max(self.need, self.need_decoy)
+        if self.caps is None:
             self.meter.setValue(0)
-            self.meter_lbl.setText(f"Payload: {human(need)} after compression — choose a cover image" if need else "Capacity: choose a cover image")
+            self.meter_lbl.setText(f"Payload: {human(self.need)} after compression. Choose a cover image." if self.need
+                                   else "Capacity: choose a cover image")
         else:
-            frac = need / max(1, self.cap)
+            cap = self.caps[self.level()]
+            frac = biggest / max(1, cap)
             self.meter.setValue(min(1000, int(frac * 1000)))
             self.meter.setProperty("over", frac > 1)
             self.meter.style().unpolish(self.meter); self.meter.style().polish(self.meter)
-            self.meter_lbl.setText(f"{human(need)} of {human(self.cap)} used ({frac*100:.1f}%)" + ("  — too big for this image" if frac > 1 else ""))
+            txt = f"{human(self.need)} of {human(cap)}"
+            if self.use_decoy.isChecked():
+                txt += f"  ·  decoy {human(self.need_decoy)}"
+            txt += ". The image always looks equally full, whatever you hide."
+            if frac > 1:
+                txt = "Too big for this image at this stealth level. Pick a lower level or a bigger photo."
+            self.meter_lbl.setText(txt)
         self.validate()
 
     def validate(self):
-        need = getattr(self, "need", 0)
-        ok_pw = bool(self.pw.text()) and self.pw.text() == self.pw2.text()
-        if self.pw2.text() and self.pw.text() != self.pw2.text():
-            self.pw_hint.setText("Passwords don't match.")
-        elif self.pw.text() and len(self.pw.text()) < 10:
-            self.pw_hint.setText("Short password. Anyone with the image can brute-force it offline — go longer.")
-        else:
-            self.pw_hint.setText("Use a long passphrase — the key is derived with Argon2id.")
-        fits = self.cap is not None and 0 < need <= self.cap
-        self.go.setEnabled(bool(self.cover.path and ok_pw and fits))
+        pw, pw2 = self.pw.text(), self.pw2.text()
+        ok = bool(pw) and pw == pw2
+        hint = "Use a long passphrase. The key is derived with Argon2id."
+        if pw2 and pw != pw2:
+            hint, ok = "Passwords don't match.", False
+        elif pw and len(pw) < 10:
+            hint = "Short password. Anyone with the image can brute-force it offline, so go longer."
+        if self.use_decoy.isChecked():
+            dpw, dpw2 = self.dpw.text(), self.dpw2.text()
+            if not self.need_decoy:
+                ok = False
+            elif not dpw or dpw != dpw2:
+                ok = False
+                if dpw2 and dpw != dpw2:
+                    hint = "Decoy passwords don't match."
+            elif dpw == pw:
+                ok, hint = False, "The decoy password must be different from the real one."
+        self.pw_hint.setText(hint)
+        cap = self.caps[self.level()] if self.caps else None
+        fits = cap is not None and 0 < self.need <= cap and self.need_decoy <= cap
+        self.go.setEnabled(bool(self.cover.path and ok and fits))
 
     def run(self):
         src = Path(self.cover.path)
         out, _ = QFileDialog.getSaveFileName(self, "Save stego image", str(src.with_name(src.stem + "_sc.png")), "PNG (*.png)")
         if not out:
             return
-        self.go.setEnabled(False); self.status("Encrypting and hiding…")
-        t = Task(hide, self.cover.path, self.payload(), self.pw.text(), out)
+        self.go.setEnabled(False); self.status("Encrypting, hiding and running steganalysis…")
+        # read every widget here on the GUI thread; the worker only gets plain values
+        cover, payload, pw, level = self.cover.path, self.payload(), self.pw.text(), self.level()
+        decoy = self.decoy()
+        dpw = self.dpw.text() if decoy else None
+        t = Task(lambda: hide(cover, payload, pw, out, stealth=level, decoy=decoy,
+                              decoy_password=dpw, analyse=True))
         t.sig.done.connect(self.done)
         t.sig.failed.connect(self.failed)
         self.pool.start(t)
 
     def done(self, r):
-        self.status(f"Saved {r.out_path.name} — {human(r.payload_bytes)} hidden, {r.pixels_changed:,} LSBs changed.")
-        self.pw.clear(); self.pw2.clear()
-        QMessageBox.information(self, "Done", f"Hidden in:\n{r.out_path}\n\nShare the PNG as a file. "
-                                "Re-saving, resizing or sending it through apps that compress images will destroy the data.")
+        an = r.analysis
+        self.status(f"Saved {r.out_path.name}. {pct(r.change_rate)} of bits changed, detectability {an['verdict']}.")
+        for w in (self.pw, self.pw2, self.dpw, self.dpw2):
+            w.clear()
+        before, after = max(an["before"].values()), max(an["after"].values())
+        QMessageBox.information(self, "Done",
+            f"Hidden in:\n{r.out_path}\n\n"
+            f"Stealth: {r.stealth}  ·  {pct(r.change_rate)} of usable bits changed\n"
+            + (f"Decoy: {human(r.decoy_bytes)} in the other region\n" if r.decoy_bytes is not None else "")
+            + f"\nSteganalysis (RS): {pct(before)} before → {pct(after)} after\n{VERDICT_TEXT[an['verdict']]}\n\n"
+            "Share the PNG as a file. Re-saving, resizing or sending it through apps that compress images destroys the data.")
 
     def failed(self, msg: str):
         self.status("Failed."); self.validate()
@@ -276,7 +357,9 @@ class RevealTab(QWidget):
         self.pw.textChanged.connect(self.validate); self.pw.returnPressed.connect(self.run)
         self.go = QPushButton("Reveal"); self.go.setObjectName("primary"); self.go.setEnabled(False)
         self.go.clicked.connect(self.run)
-        row = QHBoxLayout(); row.addWidget(self.pw, 1); row.addWidget(self.go)
+        self.an = QPushButton("Analyse"); self.an.setEnabled(False); self.an.setToolTip("RS steganalysis: does this image look like it hides LSB data?")
+        self.an.clicked.connect(self.analyse)
+        row = QHBoxLayout(); row.addWidget(self.pw, 1); row.addWidget(self.go); row.addWidget(self.an)
 
         self.out = QPlainTextEdit(); self.out.setReadOnly(True); self.out.setPlaceholderText("Hidden content appears here.")
         self.copy = QPushButton("Copy text"); self.save = QPushButton("Save file…")
@@ -292,6 +375,22 @@ class RevealTab(QWidget):
 
     def validate(self):
         self.go.setEnabled(bool(self.img.path and self.pw.text()))
+        self.an.setEnabled(bool(self.img.path))
+
+    def analyse(self):
+        self.an.setEnabled(False); self.status("Running RS steganalysis…")
+        t = Task(analyse, self.img.path)
+        t.sig.done.connect(self.analysed); t.sig.failed.connect(self.failed)
+        self.pool.start(t)
+
+    def analysed(self, res: dict):
+        self.validate(); self.copy.setEnabled(False); self.save.setEnabled(False)
+        rates = "   ".join(f"{k} {pct(v)}" for k, v in res["rates"].items())
+        self.out.setPlainText(f"RS steganalysis of {Path(self.img.path).name}\n\n"
+                              f"Estimated LSB-embedded pixels:\n{rates}\n\n{VERDICT_TEXT[res['verdict']]}\n\n"
+                              "Clean photos usually read 0–5%. This test can't see encrypted data, only the "
+                              "statistical fingerprint LSB changes leave behind.")
+        self.status("Analysis done.")
 
     def run(self):
         if not self.go.isEnabled():
@@ -332,7 +431,7 @@ class Main(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"StegoCrypt {VERSION}")
-        self.resize(1040, 680)
+        self.resize(1100, 780)
         self.pool = QThreadPool.globalInstance()
 
         root = QWidget(); root.setObjectName("root")
@@ -340,7 +439,7 @@ class Main(QMainWindow):
         head = QHBoxLayout()
         logo = QLabel("◆"); logo.setStyleSheet("color:#ff3b30;font-size:20px;")
         name = QLabel("StegoCrypt"); name.setStyleSheet("font-size:24px;font-weight:700;")
-        sub = label("AES-256-GCM  ·  Argon2id  ·  DCT-energy pixel selection", "muted"); sub.setWordWrap(False)
+        sub = label("AES-256-GCM  ·  Argon2id  ·  DCT-energy selection  ·  matrix embedding", "muted"); sub.setWordWrap(False)
         head.addWidget(logo); head.addWidget(name); head.addSpacing(10); head.addWidget(sub); head.addStretch()
         v.addLayout(head)
 

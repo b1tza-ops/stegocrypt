@@ -1,4 +1,4 @@
-"""Command-line interface: stegocrypt hide | reveal | capacity."""
+"""Command-line interface: stegocrypt hide | reveal | capacity | analyse."""
 from __future__ import annotations
 
 import argparse
@@ -7,19 +7,25 @@ import os
 import sys
 from pathlib import Path
 
-from .core import KIND_FILE, VERSION, Payload, StegoError, capacity, hide, reveal
+from .analysis import VERDICT_TEXT, analyse
+from .core import (DEFAULT_STEALTH, KIND_FILE, STEALTH, VERSION, Payload, StegoError, capacities, hide,
+                   reveal)
 
 
-def _password(args, confirm: bool) -> str:
-    if args.password_env:
-        pw = os.environ.get(args.password_env, "")
+def _password(env: str | None, prompt: str, confirm: bool) -> str:
+    if env:
+        pw = os.environ.get(env, "")
         if not pw:
-            sys.exit(f"error: ${args.password_env} is empty or not set")
+            sys.exit(f"error: ${env} is empty or not set")
         return pw
-    pw = getpass.getpass("Password: ")
-    if confirm and getpass.getpass("Confirm:  ") != pw:
+    pw = getpass.getpass(f"{prompt}: ")
+    if confirm and getpass.getpass("Confirm: ") != pw:
         sys.exit("error: passwords don't match")
     return pw
+
+
+def _pct(x: float) -> str:
+    return f"{x * 100:.1f}%"
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -33,39 +39,63 @@ def main(argv: list[str] | None = None) -> None:
     g.add_argument("-t", "--text", help="message to hide")
     g.add_argument("-f", "--file", help="file to hide")
     h.add_argument("-o", "--out", required=True, help="output PNG")
+    h.add_argument("-s", "--stealth", choices=list(STEALTH), default=DEFAULT_STEALTH,
+                   help=f"fewer changes = less capacity (default: {DEFAULT_STEALTH})")
+    d = h.add_mutually_exclusive_group()
+    d.add_argument("--decoy-text", help="decoy message revealed by a second password")
+    d.add_argument("--decoy-file", help="decoy file revealed by a second password")
     h.add_argument("--password-env", metavar="VAR", help="read password from this env var")
+    h.add_argument("--decoy-password-env", metavar="VAR")
+    h.add_argument("--no-analyse", action="store_true", help="skip the RS steganalysis check")
 
     r = sub.add_parser("reveal", help="extract hidden data")
     r.add_argument("image")
     r.add_argument("-o", "--out-dir", default=".", help="where to write a hidden file (default: .)")
     r.add_argument("--password-env", metavar="VAR")
 
-    c = sub.add_parser("capacity", help="how much an image can hold")
+    c = sub.add_parser("capacity", help="how much an image can hold at each stealth level")
     c.add_argument("image")
+
+    a = sub.add_parser("analyse", aliases=["analyze"], help="RS steganalysis: estimate LSB embedding in an image")
+    a.add_argument("image")
 
     args = ap.parse_args(argv)
     try:
         if args.cmd == "capacity":
-            print(f"{capacity(args.image):,} bytes (after compression)")
+            for lvl, cap in capacities(args.image).items():
+                print(f"{lvl:<7} {cap:>10,} bytes per message")
+        elif args.cmd in ("analyse", "analyze"):
+            res = analyse(args.image)
+            print("RS estimate of LSB-embedded pixels: " + "  ".join(f"{k} {_pct(v)}" for k, v in res["rates"].items()))
+            print(VERDICT_TEXT[res["verdict"]])
         elif args.cmd == "hide":
             payload = Payload.text(args.text) if args.text is not None else Payload.file(args.file)
-            res = hide(args.cover, payload, _password(args, confirm=True), args.out)
-            pct = res.payload_bytes / max(1, res.capacity_bytes) * 100
-            print(f"[+] hidden in {res.out_path}  ({res.payload_bytes:,} bytes, {pct:.1f}% of capacity, "
-                  f"{res.pixels_changed:,} LSBs flipped)")
+            decoy = (Payload.text(args.decoy_text) if args.decoy_text is not None
+                     else Payload.file(args.decoy_file) if args.decoy_file else None)
+            pw = _password(args.password_env, "Password", confirm=True)
+            dpw = _password(args.decoy_password_env, "Decoy password", confirm=True) if decoy else None
+            res = hide(args.cover, payload, pw, args.out, stealth=args.stealth, decoy=decoy,
+                       decoy_password=dpw, analyse=not args.no_analyse)
+            print(f"[+] hidden in {res.out_path}")
+            print(f"    stealth {res.stealth}: {res.payload_bytes:,} of {res.capacity_bytes:,} bytes"
+                  + (f", decoy {res.decoy_bytes:,} bytes" if res.decoy_bytes is not None else "")
+                  + f", {_pct(res.change_rate)} of slots changed")
+            if res.analysis:
+                an = res.analysis
+                print(f"    RS before {_pct(max(an['before'].values()))}  after {_pct(max(an['after'].values()))}"
+                      f"  (+{_pct(an['delta'])})")
+                print("    " + VERDICT_TEXT[an["verdict"]])
         elif args.cmd == "reveal":
-            p = reveal(args.image, _password(args, confirm=False))
+            p = reveal(args.image, _password(args.password_env, "Password", confirm=False))
             if p.kind == KIND_FILE:
-                out = Path(args.out_dir) / Path(p.name or "hidden.bin").name   # no path traversal
+                out = Path(args.out_dir) / Path(p.name or "hidden.bin").name
                 if out.exists():
                     sys.exit(f"error: {out} already exists, not overwriting")
                 out.write_bytes(p.data)
                 print(f"[+] extracted file: {out} ({len(p.data):,} bytes)")
             else:
                 print(p.as_text())
-    except StegoError as e:
-        sys.exit(f"error: {e}")
-    except FileNotFoundError as e:
+    except (StegoError, FileNotFoundError) as e:
         sys.exit(f"error: {e}")
 
 

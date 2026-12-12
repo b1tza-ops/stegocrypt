@@ -1,12 +1,15 @@
-# StegoCrypt v3
+# StegoCrypt v3.1
 
-Hide encrypted messages and files inside images.
+Hide encrypted messages and files inside images, and check how detectable the result is.
 
-- **AES-256-GCM** authenticated encryption, so a tampered image fails loudly instead of decrypting garbage
-- **Argon2id** key derivation (3 passes, 64 MiB), so password guessing is slow and memory-hard
-- **DCT-energy pixel selection**: data only goes into the most textured half of the image, never into flat areas where LSB changes are easiest to detect
-- **No magic header**: without the password, nothing marks the image as carrying data
-- **Drag-and-drop GUI** (PySide6) plus a scriptable **CLI**
+- **AES-256-GCM** authenticated encryption, with the key derived by **Argon2id** (3 passes, 64 MiB)
+- **DCT-energy pixel selection**: only the busiest half of the image is ever touched
+- **Matrix embedding** (Hamming codes): the same data with far fewer changed pixels
+- **Constant footprint**: the image always looks equally full, whether it holds 10 bytes or the maximum
+- **Plausible deniability**: an optional decoy message with its own password, which is indistinguishable from an image without one
+- **Built-in steganalysis**: RS analysis on every output, plus an "Analyse" button for any image
+- **No magic header**: without a password, nothing marks the image as carrying data
+- Drag-and-drop **GUI** (PySide6) and a scriptable **CLI**
 
 ## Install
 
@@ -17,35 +20,53 @@ pip install .                 # CLI only
 
 ## Use
 
-GUI:
 ```bash
 stegocrypt-gui                # or: python -m stegocrypt
 ```
 
-CLI:
 ```bash
 stegocrypt capacity photo.jpg
-stegocrypt hide photo.jpg -t "meet at 0300" -o out.png
-stegocrypt hide photo.jpg -f secret.zip -o out.png
-stegocrypt reveal out.png                 # prints text, or writes the hidden file to ./
+stegocrypt hide photo.jpg -t "meet at 0300" -o out.png                  # default stealth: ghost
+stegocrypt hide photo.jpg -f secret.zip -o out.png -s normal            # more room, less stealth
+stegocrypt hide photo.jpg -t "real plans" --decoy-text "shopping list" -o out.png
+stegocrypt reveal out.png                 # whichever password you type decides what comes out
+stegocrypt analyse suspicious.png         # RS steganalysis on any image
 ```
-Passwords are prompted (never passed on the command line). For scripts: `--password-env VAR`.
+Passwords are prompted, never passed as arguments. For scripts: `--password-env VAR` and `--decoy-password-env VAR`.
+
+## Stealth levels
+
+| Level | Code | Bits changed | Capacity (1080p photo, per message) | RS result* |
+|---|---|---|---|---|
+| ghost (default) | Hamming(63,6) | ~1.6% | ~18 KB | low |
+| max | Hamming(31,5) | ~3.1% | ~31 KB | low–moderate |
+| high | Hamming(15,4) | ~6.3% | ~52 KB | moderate |
+| normal | Hamming(7,3) | ~12.5% | ~83 KB | high |
+
+\*Measured increase in RS-estimated embedding rate on test images. Your photos will vary; the app measures every output.
 
 ## How it works
 
-1. The payload (text or file + filename) is packed and zlib-compressed.
-2. A random 16-byte salt and your password go through Argon2id → 64 bytes: a 256-bit AES key and a 256-bit shuffle seed.
-3. The payload is encrypted with AES-256-GCM (random 96-bit nonce; the salt and length are authenticated as AAD).
-4. The image is split into 8×8 blocks and each block is ranked by the **AC energy of its DCT**, computed exactly with integer maths via Parseval's theorem (`Σx² − (Σx)²/64`), so the ranking is identical on every machine. Ranking uses the image with LSBs cleared, so embedding can't change which blocks are picked.
-5. The salt goes into the LSBs of the highest-energy block. Everything else (nonce, length, ciphertext) is scattered across the top-half blocks in an order shuffled by the password-derived seed.
-6. The output is always **PNG**. Lossy formats would destroy the hidden bits.
+1. The payload (text, or a file plus its filename) is packed and zlib-compressed.
+2. A random 16-byte salt and your password go through Argon2id, giving 64 bytes: a 256-bit AES key and a 256-bit shuffle seed.
+3. The payload is encrypted with AES-256-GCM. The salt, length and stealth level are authenticated as AAD.
+4. The image is split into 8×8 blocks, ranked by the **AC energy of each block's DCT**. Thanks to Parseval's theorem this is computed exactly in integers (`Σx² − (Σx)²/64`), so the ranking is identical on every machine. Ranking ignores LSBs, so embedding can't change it. Only the top half of blocks is used.
+5. The salt goes into the highest-energy block. Every other usable slot is split into **two equal regions**.
+6. The real message goes into a **randomly chosen** region; the decoy, or pure random padding, fills the other. Each region is read in an order shuffled by its own password, and is **always completely filled**: `nonce | length | ciphertext | random padding`.
+7. Bits are written with **matrix embedding**: k message bits per group of 2^k − 1 pixels, changing at most one pixel per group.
+8. Reveal derives the key once, then tries both regions at every stealth level. Only the right password and region passes the GCM check.
+
+## Deniability: what it does and doesn't do
+
+Every image has two full regions of random-looking data, whether or not a decoy exists. If you're forced to give up a password, give the decoy's. Nothing in the image proves a second message exists. The tool can't protect you from someone who doesn't believe you, or who has your original cover photo to compare against, so never keep the original next to the stego image.
 
 ## Limits (read these)
 
-- **Share the PNG as a file.** Anything that resizes or recompresses the image (WhatsApp, Instagram, Discord previews, "optimisers", screenshots) destroys the data.
-- **Your password is the security.** Anyone holding the image can try passwords offline. Argon2id slows that down a lot, but a weak password still falls. Use a long passphrase.
-- **Steganography hides; it doesn't make you invisible.** LSB embedding can still be spotted by statistical steganalysis, especially at high fill levels. Energy-based selection and low fill (under ~10% of capacity) help. Assume a determined analyst with the original cover can tell something changed.
-- Capacity is roughly `(W × H) / 2 × 3 / 8` bytes for a busy photo: about 380 KB for 1080p.
+- **Share the PNG as a file.** Anything that resizes or recompresses it (WhatsApp, Instagram, Discord previews, screenshots) destroys the data.
+- **Your password is the security.** Anyone with the image can guess passwords offline. Argon2id slows that down a lot; a weak password still falls.
+- **RS "low" doesn't mean undetectable.** RS is a classic detector. Modern machine-learning steganalysis is stronger, especially with access to many of your images. Ghost level plus a busy, high-resolution photo is your best bet.
+- **Fixed footprint costs capacity.** Each message gets half the space, and padding always fills the rest. That's the price of not leaking size or decoy existence.
+- v3.1 images aren't readable by v3.0 and vice versa.
 
 ## Develop
 
