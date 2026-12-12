@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stegocrypt"
-version = "4.0.0"
+version = "4.1.0"
 description = "Content-adaptive steganography: syndrome-trellis codes, HILL costs, +-1 embedding, AES-256-GCM, decoy passwords."
 readme = "README.md"
 license = { text = "MIT" }

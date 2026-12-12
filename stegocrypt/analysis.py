@@ -73,7 +73,7 @@ def rs_rates(rgb: np.ndarray) -> dict[str, float]:
 def analyse(path: str | Path) -> dict:
     """RS estimate for a single image (no original to compare against)."""
     from .core import _load          # same loader as hide/reveal: clean errors, EXIF, 16-bit
-    rgb, _ = _load(path)
+    rgb, _, _ = _load(path)
     rates = rs_rates(rgb)
     worst = max(rates.values())
     return {"rates": rates, "max": worst, "verdict": _verdict_single(worst)}

@@ -225,21 +225,18 @@ FIXTURES = __import__("pathlib").Path(__file__).parent / "fixtures"
 
 
 def test_golden_image_still_reveals():
-    """Committed image made by v4.0. Any change that breaks it breaks every user's existing images."""
-    g = FIXTURES / "golden_v4.png"
-    assert reveal(g, "golden-pass").as_text() == "golden v4: if this fails, old images are unreadable"
+    """Committed image made by v4.1. Any change that breaks it breaks every user's existing images."""
+    g = FIXTURES / "golden_v4.1.png"
+    assert reveal(g, "golden-pass").as_text() == "golden v4.1: if this fails, old images are unreadable"
     assert reveal(g, "golden-decoy").as_text() == "golden decoy"
 
 
 def test_keyed_perm_is_pinned():
-    """The permutation is defined by SHAKE-256, not numpy's RNG, so it must never change."""
-    from stegocrypt.core import _keyed_perm
-    p = _keyed_perm(b"pin", 10)
-    assert sorted(p.tolist()) == list(range(10))
-    assert p.tolist() == _keyed_perm(b"pin", 10).tolist()
-    import hashlib
-    keys = np.frombuffer(hashlib.shake_256(b"pin").digest(80), dtype="<u8")
-    assert p.tolist() == np.argsort(keys, kind="stable").tolist()
+    """The shuffle is part of the file format. These values must never change."""
+    from stegocrypt import stc
+    assert stc.keyed_perm(b"pin", 20).tolist() == [5, 14, 12, 16, 10, 13, 1, 0, 15, 18, 6, 17, 4, 9, 8, 3, 19, 11, 2, 7]
+    big = stc.keyed_perm(b"x", 1_000_003)
+    assert np.array_equal(np.sort(big), np.arange(1_000_003))
 
 
 def test_exif_rotation_respected(tmp_path):
@@ -374,3 +371,69 @@ def test_rs_blind_to_plus_minus_one(tmp_path):
 def test_save_to_missing_folder_clean_error(cover, tmp_path):
     with pytest.raises(StegoError, match="save"):
         hide(cover, Payload.text("x"), PW, tmp_path / "no" / "such" / "dir" / "o.png")
+
+
+
+# ---------------------------------------------------------------- bug-hunt regressions (v4.1)
+
+def test_box_filter_exact_next_to_flat_areas():
+    rng = np.random.default_rng(0)
+    img = np.full((600, 800), 120.0); img[:, 400:] += rng.normal(0, 20, (600, 400))
+    rho = np.minimum(1 / (stc._box(np.abs(stc._conv3(img, stc._KB)), 3) + 1e-10), stc.COST_CAP)
+    fast = stc._box(rho, 15)
+    pad = np.pad(rho, 7, mode="reflect")
+    for y, x in [(50, 450), (300, 600), (550, 790), (10, 405)]:
+        ref = pad[y:y + 15, x:x + 15].mean()
+        assert abs(fast[y, x] - ref) / ref < 1e-6
+    assert fast.min() > 0
+
+
+def test_multi_chunk_roundtrip(cover, tmp_path, monkeypatch):
+    monkeypatch.setattr(stc, "CHUNK_SLOTS", 4096)      # force many chunks on a small image
+    f = tmp_path / "p.bin"; f.write_bytes(np.random.default_rng(4).bytes(3000))
+    r = hide(cover, Payload.file(f), PW, tmp_path / "o.png", stealth="normal",
+             decoy=Payload.text("d"), decoy_password="other pw")
+    assert reveal(r.out_path, PW).data == f.read_bytes()
+    assert reveal(r.out_path, "other pw").as_text() == "d"
+
+
+def test_trellis_releases_gil():
+    import threading, time
+    rng = np.random.default_rng(0); n = 1_500_000
+    x = rng.integers(0, 2, n, dtype=np.uint8); m = rng.integers(0, 2, n // 16, dtype=np.uint8)
+    stc.embed(x[:1600], np.ones(1600), m[:100], 16, b"k")          # warm the JIT
+    ticks, done = [], threading.Event()
+    def ui():
+        while not done.is_set():
+            ticks.append(time.time()); time.sleep(0.005)
+    th = threading.Thread(target=ui); th.start()
+    t0 = time.time(); stc.embed(x, np.ones(n), m, 16, b"k"); done.set(); th.join()
+    stalls = np.diff([t for t in ticks if t >= t0])
+    assert stalls.size and stalls.max() < 0.2
+
+
+def test_icc_profile_kept(tmp_path):
+    from PIL import ImageCms
+    icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    rgb = np.random.default_rng(0).integers(0, 256, (200, 300, 3), dtype=np.uint8)
+    Image.fromarray(rgb).save(tmp_path / "p3.jpg", icc_profile=icc, quality=95)
+    r = hide(tmp_path / "p3.jpg", Payload.text("x"), PW, tmp_path / "o.png")
+    assert Image.open(r.out_path).info.get("icc_profile") == icc
+    assert reveal(r.out_path, PW).as_text() == "x"
+
+
+def test_huge_image_refused_cleanly(tmp_path, monkeypatch):
+    import stegocrypt.core as core
+    monkeypatch.setattr(core, "MAX_PIXELS", 10_000)
+    Image.fromarray(np.zeros((200, 200, 3), np.uint8)).save(tmp_path / "big.png")
+    with pytest.raises(StegoError, match="MP"):
+        capacity(tmp_path / "big.png")
+
+
+def test_no_numba_disk_cache_when_frozen(monkeypatch):
+    import importlib, sys as _sys
+    monkeypatch.setattr(_sys, "frozen", True, raising=False)
+    import stegocrypt.stc as mod
+    assert importlib.reload(mod)._CACHE is False
+    monkeypatch.delattr(_sys, "frozen")
+    importlib.reload(mod)

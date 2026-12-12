@@ -35,11 +35,11 @@ Stealth level = relative payload (message bits per pixel value in a region):
 """
 from __future__ import annotations
 
-import hashlib
 import os
 import secrets
 import struct
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -51,8 +51,8 @@ from PIL import Image, ImageOps
 
 from . import stc
 
-VERSION = "4.0.0"
-AAD_PREFIX = b"StegoCrypt-v4"
+VERSION = "4.1.0"
+AAD_PREFIX = b"StegoCrypt-v4.1"
 MAX_UNPACKED = 256 * 1024 * 1024     # refuse to inflate payloads beyond this (zip-bomb guard)
 SALT_LEN, NONCE_LEN, LEN_LEN, TAG_LEN = 16, 12, 4, 16
 SALT_BITS = SALT_LEN * 8
@@ -65,6 +65,7 @@ STEALTH = {"normal": 4, "high": 8, "max": 16, "ghost": 32}     # STC width w = 1
 SALT_W = 16
 SALT_SLOTS = SALT_BITS * SALT_W
 FLAT_COST = 1e3      # HILL cost above this = essentially flat (no texture)
+MAX_PIXELS = 100_000_000   # ~100 MP: beyond this, RAM use gets silly. Downscale first.
 DEFAULT_STEALTH = "max"
 
 KIND_TEXT, KIND_FILE = 0, 1
@@ -117,7 +118,7 @@ class HideResult:
 
 # ---------------------------------------------------------------- image helpers
 
-def _load(path: str | Path) -> tuple[np.ndarray, np.ndarray | None]:
+def _load(path: str | Path) -> tuple[np.ndarray, np.ndarray | None, bytes | None]:
     try:
         im = Image.open(path)
         im.load()
@@ -125,6 +126,9 @@ def _load(path: str | Path) -> tuple[np.ndarray, np.ndarray | None]:
         im = ImageOps.exif_transpose(im)
     except Exception as e:  # noqa: BLE001
         raise StegoError(f"Couldn't open image: {e}") from e
+    if im.width * im.height > MAX_PIXELS:
+        raise StegoError(f"Image is {im.width * im.height / 1e6:.0f} MP. Resize it to under {MAX_PIXELS // 1_000_000} MP first.")
+    icc = im.info.get("icc_profile")      # keep wide-gamut (e.g. iPhone Display P3) colours correct
     if im.mode in ("I;16", "I;16B", "I;16L", "I;16N", "I", "F"):
         # 16/32-bit greyscale: convert("RGB") would clip everything above 255 to white
         a = np.array(im).astype(np.float64)
@@ -137,15 +141,16 @@ def _load(path: str | Path) -> tuple[np.ndarray, np.ndarray | None]:
         alpha, rgb = arr[..., 3].copy(), arr[..., :3].copy()
     else:
         rgb = np.array(im.convert("RGB"))
-    return np.ascontiguousarray(rgb), alpha
+    return np.ascontiguousarray(rgb), alpha, icc
 
 
-def _save(path: Path, rgb: np.ndarray, alpha: np.ndarray | None) -> None:
+def _save(path: Path, rgb: np.ndarray, alpha: np.ndarray | None, icc: bytes | None = None) -> None:
+    extra = {"icc_profile": icc} if icc else {}
     try:
         if alpha is not None:
-            Image.fromarray(np.dstack([rgb, alpha]), "RGBA").save(path, "PNG")
+            Image.fromarray(np.dstack([rgb, alpha]), "RGBA").save(path, "PNG", **extra)
         else:
-            Image.fromarray(rgb, "RGB").save(path, "PNG")
+            Image.fromarray(rgb, "RGB").save(path, "PNG", **extra)
     except OSError as e:
         raise StegoError(f"Couldn't save {path}: {e}") from e
 
@@ -153,10 +158,7 @@ def _save(path: Path, rgb: np.ndarray, alpha: np.ndarray | None) -> None:
 # ---------------------------------------------------------------- layout
 
 def _keyed_perm(key: bytes, n: int) -> np.ndarray:
-    """Permutation of range(n) defined only by SHAKE-256(key): portable across machines,
-    OSes and library versions (numpy's Generator streams are not guaranteed to be)."""
-    sort_keys = np.frombuffer(hashlib.shake_256(key).digest(8 * n), dtype="<u8") if n else np.zeros(0, "<u8")
-    return np.argsort(sort_keys, kind="stable")
+    return stc.keyed_perm(key, n)
 
 
 def _layout(shape: tuple) -> np.ndarray:
@@ -276,12 +278,12 @@ def _region_slots(shape: tuple) -> int:
 
 def capacity(cover: str | Path, stealth: str = DEFAULT_STEALTH) -> int:
     """Max packed payload bytes for ONE message (real or decoy) at this stealth level."""
-    rgb, _ = _load(cover)
+    rgb, _, _ = _load(cover)
     return _region_capacity(_region_slots(rgb.shape), STEALTH[stealth])
 
 
 def capacities(cover: str | Path) -> dict[str, int]:
-    rgb, _ = _load(cover)
+    rgb, _, _ = _load(cover)
     n = _region_slots(rgb.shape)
     return {s: _region_capacity(n, w) for s, w in STEALTH.items()}
 
@@ -300,7 +302,7 @@ def hide(cover: str | Path, payload: Payload, password: str, out: str | Path, *,
         raise StegoError("Password can't be empty.")
     w = STEALTH[stealth]
 
-    rgb, alpha = _load(cover)
+    rgb, alpha, icc = _load(cover)
     region_n = _region_slots(rgb.shape)
     cap = _region_capacity(region_n, w)
     if cap <= 0:
@@ -334,6 +336,7 @@ def hide(cover: str | Path, payload: Payload, password: str, out: str | Path, *,
     if len(items) == 2:
         assignment[1 - real_rid] = items[1]
 
+    jobs = []
     for rid, region in enumerate(_regions(order, salt)):
         nbits = _frame_bits(region.size, w)
         need_bytes = -(-nbits // 8)
@@ -349,14 +352,19 @@ def hide(cover: str | Path, payload: Payload, password: str, out: str | Path, *,
         else:
             slots, code, stream = region, b"padding", os.urandom(need_bytes)
         slots = slots[: nbits * w]
-        y = stc.embed(flat[slots] & 1, costs[slots], _bits(stream)[:nbits], w, code)
+        jobs.append((slots, code, _bits(stream)[:nbits]))
+
+    # the two regions are independent and the trellis releases the GIL: code them in parallel
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        ys = list(ex.map(lambda j: stc.embed(flat[j[0]] & 1, costs[j[0]], j[2], w, j[1]), jobs))
+    for (slots, _, _), y in zip(jobs, ys):
         changed += _apply(flat, slots, y)
         used += slots.size
 
     out = Path(out)
     if out.suffix.lower() != ".png":
         out = out.with_suffix(".png")
-    _save(out, rgb, alpha)
+    _save(out, rgb, alpha, icc)
 
     res = HideResult(out, stealth, cap, len(items[0][0]),
                      len(items[1][0]) if len(items) == 2 else None, used, changed, flat.size)
@@ -369,7 +377,7 @@ def hide(cover: str | Path, payload: Payload, password: str, out: str | Path, *,
 
 
 def reveal(stego: str | Path, password: str) -> Payload:
-    rgb, _ = _load(stego)
+    rgb, _, _ = _load(stego)
     flat = rgb.reshape(-1)
     fail = StegoError("Nothing found. Wrong password, or the image was re-saved, resized or "
                       "converted to JPEG after hiding.")
