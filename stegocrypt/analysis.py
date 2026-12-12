@@ -14,7 +14,6 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
 
 CHANNELS = ("R", "G", "B")
 
@@ -44,6 +43,8 @@ def rs_rate(channel: np.ndarray) -> float:
     if w4 == 0 or h == 0:
         return 0.0
     g = channel[:, :w4].astype(np.int32).reshape(-1, 4)
+    if len(g) < 64:                  # too few pixel groups for a meaningful estimate
+        return 0.0
     rm, sm, rnm, snm = _rs_counts(g)
     r1, s1, rn1, sn1 = _rs_counts(g ^ 1)        # same stats with every LSB flipped
     d0, d1 = rm - sm, r1 - s1
@@ -71,7 +72,8 @@ def rs_rates(rgb: np.ndarray) -> dict[str, float]:
 
 def analyse(path: str | Path) -> dict:
     """RS estimate for a single image (no original to compare against)."""
-    rgb = np.array(Image.open(path).convert("RGB"))
+    from .core import _load          # same loader as hide/reveal: clean errors, EXIF, 16-bit
+    rgb, _ = _load(path)
     rates = rs_rates(rgb)
     worst = max(rates.values())
     return {"rates": rates, "max": worst, "verdict": _verdict_single(worst)}

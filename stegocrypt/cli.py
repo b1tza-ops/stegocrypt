@@ -24,6 +24,16 @@ def _password(env: str | None, prompt: str, confirm: bool) -> str:
     return pw
 
 
+_SAFE = {ord("\n"), ord("\t")}
+
+
+def _terminal_safe(s: str) -> str:
+    """Hidden text is attacker-controlled. Strip control characters (ANSI escapes etc.)
+    so printing it can't rewrite the terminal, fake output or set the window title."""
+    return "".join(ch if (ord(ch) >= 32 and ord(ch) != 127 and not 0x80 <= ord(ch) < 0xA0) or ord(ch) in _SAFE
+                   else f"\\x{ord(ch):02x}" for ch in s)
+
+
 def _pct(x: float) -> str:
     return f"{x * 100:.1f}%"
 
@@ -94,7 +104,7 @@ def main(argv: list[str] | None = None) -> None:
                 out.write_bytes(p.data)
                 print(f"[+] extracted file: {out} ({len(p.data):,} bytes)")
             else:
-                print(p.as_text())
+                print(_terminal_safe(p.as_text()) if sys.stdout.isatty() else p.as_text())
     except (StegoError, FileNotFoundError) as e:
         sys.exit(f"error: {e}")
 

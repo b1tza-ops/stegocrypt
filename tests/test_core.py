@@ -234,9 +234,12 @@ def test_rs_clean_vs_heavy(tmp_path):
 
 def test_rs_tracks_stealth(tmp_path):
     c = natural_cover(tmp_path / "n.png")
-    deltas = {lvl: hide(c, Payload.text("x"), PW, tmp_path / f"{lvl}.png", stealth=lvl, analyse=True).analysis["delta"]
-              for lvl in ("normal", "ghost")}
-    assert deltas["ghost"] < 0.02 < deltas["normal"]
+    def mean_delta(lvl):        # RS is noisy on small images, so average a few runs
+        return np.mean([hide(c, Payload.text("x"), PW, tmp_path / "o.png", stealth=lvl, analyse=True).analysis["delta"]
+                        for _ in range(3)])
+    ghost, mx, normal = mean_delta("ghost"), mean_delta("max"), mean_delta("normal")
+    assert ghost < mx < normal
+    assert ghost < 0.025 and normal > 0.06
 
 
 def test_cli_analyse_and_decoy(tmp_path, monkeypatch, capsys):
@@ -248,3 +251,96 @@ def test_cli_analyse_and_decoy(tmp_path, monkeypatch, capsys):
     cli(["analyse", str(tmp_path / "o.png")])
     out = capsys.readouterr().out
     assert "RS before" in out and "fake" in out and "RS estimate" in out
+
+
+# ---------------------------------------------------------------- bug-hunt regressions (v3.2)
+
+FIXTURES = __import__("pathlib").Path(__file__).parent / "fixtures"
+
+
+def test_golden_image_still_reveals():
+    """Committed image made by v3.2. Any change that breaks it breaks every user's existing images."""
+    g = FIXTURES / "golden_v3.2.png"
+    assert reveal(g, "golden-pass").as_text() == "golden v3.2: if this fails, old images are unreadable"
+    assert reveal(g, "golden-decoy").as_text() == "golden decoy"
+
+
+def test_keyed_perm_is_pinned():
+    """The permutation is defined by SHAKE-256, not numpy's RNG, so it must never change."""
+    from stegocrypt.core import _keyed_perm
+    p = _keyed_perm(b"pin", 10)
+    assert sorted(p.tolist()) == list(range(10))
+    assert p.tolist() == _keyed_perm(b"pin", 10).tolist()
+    import hashlib
+    keys = np.frombuffer(hashlib.shake_256(b"pin").digest(80), dtype="<u8")
+    assert p.tolist() == np.argsort(keys, kind="stable").tolist()
+
+
+def test_exif_rotation_respected(tmp_path):
+    from PIL import ImageOps
+    rgb = np.random.default_rng(0).integers(0, 256, (300, 500, 3), dtype=np.uint8)
+    im = Image.fromarray(rgb); ex = im.getexif(); ex[0x0112] = 6        # "rotate 90 CW" like a phone
+    im.save(tmp_path / "phone.jpg", exif=ex.tobytes(), quality=95)
+    shown = ImageOps.exif_transpose(Image.open(tmp_path / "phone.jpg")).size
+    r = hide(tmp_path / "phone.jpg", Payload.text("x"), PW, tmp_path / "o.png")
+    assert Image.open(r.out_path).size == shown
+
+
+def test_16bit_greyscale_not_blown_out(tmp_path):
+    g = np.random.default_rng(1).integers(0, 65536, (200, 200)).astype(np.uint16)
+    Image.fromarray(g).save(tmp_path / "g16.png")
+    r = hide(tmp_path / "g16.png", Payload.text("x"), PW, tmp_path / "o.png")
+    out = np.array(Image.open(r.out_path))[..., 0].astype(int)
+    assert abs(out.mean() - (g >> 8).mean()) < 2
+    assert reveal(r.out_path, PW).as_text() == "x"
+
+
+def test_zip_bomb_refused(cover, tmp_path, monkeypatch):
+    import stegocrypt.core as core
+    monkeypatch.setattr(core, "MAX_UNPACKED", 1024 * 1024)           # 1 MB limit for the test
+    bomb = Payload(KIND_FILE, b"\0" * (4 * 1024 * 1024), "bomb.bin")  # compresses to ~4 KB
+    r = hide(cover, bomb, PW, tmp_path / "o.png", stealth="normal")
+    with pytest.raises(StegoError, match="zip bomb"):
+        reveal(r.out_path, PW)
+
+
+def test_cli_strips_terminal_escapes():
+    from stegocrypt.cli import _terminal_safe
+    evil = "ok\x1b]0;pwned\x07\x1b[2J\x9b31mfake\nline2\ttab"
+    safe = _terminal_safe(evil)
+    assert "\x1b" not in safe and "\x07" not in safe and "\x9b" not in safe
+    assert "line2\ttab" in safe and "\n" in safe
+
+
+@pytest.mark.parametrize("data", [b"", b"not an image", b"\x89PNG\r\n\x1a\n" + b"\0" * 50])
+def test_analyse_bad_files_clean_error(tmp_path, data):
+    p = tmp_path / "bad.png"; p.write_bytes(data)
+    with pytest.raises(StegoError):
+        analyse(p)
+
+
+def test_gui_ignores_stale_capacity(tmp_path):
+    os = __import__("os"); os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    from stegocrypt import gui
+    app = QApplication.instance() or QApplication([])
+    tab = gui.HideTab(gui.QThreadPool(), lambda s: None)
+    tab.cover.path = "/new.png"
+    tab.got_caps("/old.png", {k: 1 for k in STEALTH})               # late result for the previous image
+    assert tab.caps is None
+    tab.got_caps("/new.png", {k: 5 for k in STEALTH})
+    assert tab.caps["ghost"] == 5
+
+
+def test_gui_rejects_folder_payload(tmp_path):
+    os = __import__("os"); os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    pytest.importorskip("PySide6")
+    from PySide6.QtWidgets import QApplication
+    from stegocrypt import gui
+    app = QApplication.instance() or QApplication([])
+    msgs = []
+    tab = gui.HideTab(gui.QThreadPool(), msgs.append)
+    tab.rb_file.setChecked(True)
+    tab.file.path = str(tmp_path)                                    # a directory
+    assert tab.payload() is None and "folder" in msgs[-1]

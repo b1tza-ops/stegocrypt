@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stegocrypt"
-version = "3.1.0"
+version = "3.2.0"
 description = "Hide AES-256-GCM encrypted messages and files inside images: DCT-energy selection, matrix embedding, decoy passwords, built-in steganalysis."
 readme = "README.md"
 license = { text = "MIT" }

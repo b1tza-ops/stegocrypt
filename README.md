@@ -1,4 +1,4 @@
-# StegoCrypt v3.1
+# StegoCrypt v3.2
 
 Hide encrypted messages and files inside images, and check how detectable the result is.
 
@@ -66,7 +66,7 @@ Every image has two full regions of random-looking data, whether or not a decoy 
 - **Your password is the security.** Anyone with the image can guess passwords offline. Argon2id slows that down a lot; a weak password still falls.
 - **RS "low" doesn't mean undetectable.** RS is a classic detector. Modern machine-learning steganalysis is stronger, especially with access to many of your images. Ghost level plus a busy, high-resolution photo is your best bet.
 - **Fixed footprint costs capacity.** Each message gets half the space, and padding always fills the rest. That's the price of not leaking size or decoy existence.
-- v3.1 images aren't readable by v3.0 and vice versa.
+- v3.2 changed the image format (portable shuffle). Images from v3.0/v3.1 need the version that made them. From v3.2 on, a committed golden image in the tests guards the format.
 
 ## Develop
 

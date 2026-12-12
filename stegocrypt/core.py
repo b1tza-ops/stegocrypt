@@ -50,10 +50,11 @@ import numpy as np
 from argon2.low_level import Type, hash_secret_raw
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from PIL import Image
+from PIL import Image, ImageOps
 
-VERSION = "3.1.0"
-AAD_PREFIX = b"StegoCrypt-v3.1"
+VERSION = "3.2.0"
+AAD_PREFIX = b"StegoCrypt-v3.2"
+MAX_UNPACKED = 256 * 1024 * 1024     # refuse to inflate payloads beyond this (zip-bomb guard)
 SALT_LEN, NONCE_LEN, LEN_LEN, TAG_LEN = 16, 12, 4, 16
 SALT_BITS = SALT_LEN * 8
 HEADER_BITS = (NONCE_LEN + LEN_LEN) * 8
@@ -112,8 +113,16 @@ def _load(path: str | Path) -> tuple[np.ndarray, np.ndarray | None]:
     try:
         im = Image.open(path)
         im.load()
+        # Phone photos store rotation in EXIF. Apply it, or the output (which has no EXIF) comes out sideways.
+        im = ImageOps.exif_transpose(im)
     except Exception as e:  # noqa: BLE001
         raise StegoError(f"Couldn't open image: {e}") from e
+    if im.mode in ("I;16", "I;16B", "I;16L", "I;16N", "I", "F"):
+        # 16/32-bit greyscale: convert("RGB") would clip everything above 255 to white
+        a = np.array(im).astype(np.float64)
+        lo, hi = (0.0, 65535.0) if im.mode.startswith("I;16") else (float(a.min()), float(a.max()))
+        a = np.clip((a - lo) / max(hi - lo, 1e-9) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        im = Image.fromarray(a, "L")
     alpha = None
     if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
         arr = np.array(im.convert("RGBA"))
@@ -160,27 +169,32 @@ def _ranked_slots(rgb: np.ndarray) -> np.ndarray:
     return (pix[:, :, None] * 3 + np.arange(3)[None, None, :]).reshape(-1)
 
 
+def _keyed_perm(key: bytes, n: int) -> np.ndarray:
+    """Permutation of range(n) defined only by SHAKE-256(key): portable across machines,
+    OSes and library versions (numpy's Generator streams are not guaranteed to be)."""
+    sort_keys = np.frombuffer(hashlib.shake_256(key).digest(8 * n), dtype="<u8") if n else np.zeros(0, "<u8")
+    return np.argsort(sort_keys, kind="stable")
+
+
 def _regions(slots: np.ndarray, salt: bytes) -> tuple[np.ndarray, np.ndarray]:
     """Split the non-salt slots into two equal regions, using a salt-derived (public) shuffle."""
     rest = slots[SALT_BITS:]
-    seed = int.from_bytes(hashlib.sha256(b"stegocrypt-regions" + salt).digest(), "big")
-    mixed = rest[np.random.Generator(np.random.PCG64(seed)).permutation(rest.size)]
+    mixed = rest[_keyed_perm(b"stegocrypt/regions/" + salt, rest.size)]
     half = mixed.size // 2
     return mixed[:half], mixed[half: 2 * half]
 
 
-def _region_order(region: np.ndarray, seed: int, rid: int) -> np.ndarray:
-    rng = np.random.Generator(np.random.PCG64(np.random.SeedSequence([seed, rid])))
-    return region[rng.permutation(region.size)]
+def _region_order(region: np.ndarray, seed: bytes, rid: int) -> np.ndarray:
+    return region[_keyed_perm(b"stegocrypt/order/" + bytes([rid]) + seed, region.size)]
 
 
-def _derive(password: str, salt: bytes) -> tuple[bytes, int]:
+def _derive(password: str, salt: bytes) -> tuple[bytes, bytes]:
     if not password:
         raise StegoError("Password can't be empty.")
     k = hash_secret_raw(password.encode("utf-8"), salt, time_cost=KDF_TIME,
                         memory_cost=KDF_MEMORY_KIB, parallelism=KDF_LANES,
                         hash_len=64, type=Type.ID)
-    return k[:32], int.from_bytes(k[32:], "big")
+    return k[:32], k[32:]
 
 
 # ---------------------------------------------------------------- matrix embedding
@@ -232,7 +246,10 @@ def _pack(p: Payload) -> bytes:
 
 
 def _unpack(blob: bytes) -> Payload:
-    raw = zlib.decompress(blob)
+    d = zlib.decompressobj()
+    raw = d.decompress(blob, MAX_UNPACKED)
+    if d.unconsumed_tail or not d.eof:
+        raise StegoError(f"Hidden payload would expand to more than {MAX_UNPACKED // 2**20} MB. Refusing (possible zip bomb).")
     kind, nlen = struct.unpack(">BH", raw[:3])
     return Payload(kind, raw[3 + nlen:], raw[3:3 + nlen].decode("utf-8", errors="replace"))
 
@@ -364,6 +381,8 @@ def reveal(stego: str | Path, password: str) -> Payload:
                 continue
             try:
                 return _unpack(plain)
+            except StegoError:
+                raise
             except Exception as e:  # noqa: BLE001
                 raise StegoError(f"Decrypted, but the payload is corrupt: {e}") from e
     raise fail

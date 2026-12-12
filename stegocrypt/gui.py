@@ -118,7 +118,8 @@ class DropZone(QLabel):
         if not pm.isNull():
             self.setPixmap(pm.scaled(self.width() - 24, self.height() - 24, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         else:
-            self.setText(f"📄  {Path(path).name}\n{human(Path(path).stat().st_size)}")
+            p = Path(path)
+            self.setText(f"📄  {p.name}\n{human(p.stat().st_size) if p.is_file() else 'folder'}")
         self.setToolTip(path)
         self.picked.emit(path)
 
@@ -233,11 +234,26 @@ class HideTab(QWidget):
     def level(self) -> str:
         return self.stealth.currentData()
 
+    MAX_FILE = 64 * 1024 * 1024        # bigger than any image could hold; don't read it into memory
+
     def payload(self) -> Payload | None:
         if self.rb_text.isChecked():
             t = self.text.toPlainText()
             return Payload.text(t) if t else None
-        return Payload.file(self.file.path) if self.file.path else None
+        if not self.file.path:
+            return None
+        p = Path(self.file.path)
+        if not p.is_file():
+            self.file.clear_path(); self.status("That's a folder. Zip it first, then hide the zip.")
+            return None
+        if p.stat().st_size > self.MAX_FILE:
+            self.file.clear_path(); self.status(f"{p.name} is over {self.MAX_FILE // 2**20} MB, far more than any image can hold.")
+            return None
+        try:
+            return Payload.file(p)
+        except OSError as e:
+            self.file.clear_path(); self.status(f"Couldn't read {p.name}: {e}")
+            return None
 
     def decoy(self) -> Payload | None:
         if not self.use_decoy.isChecked():
@@ -253,11 +269,13 @@ class HideTab(QWidget):
         self.caps = None
         self.cover_info.setText("Measuring capacity…")
         t = Task(capacities, path)
-        t.sig.done.connect(self.got_caps)
-        t.sig.failed.connect(lambda m: (self.cover_info.setText(m), self.validate()))
+        t.sig.done.connect(lambda caps, path=path: self.got_caps(path, caps))
+        t.sig.failed.connect(lambda m, path=path: path == self.cover.path and (self.cover_info.setText(m), self.validate()))
         self.pool.start(t)
 
-    def got_caps(self, caps: dict):
+    def got_caps(self, path: str, caps: dict):
+        if path != self.cover.path:       # a newer image was picked while this one was measuring
+            return
         self.caps = caps
         self.cover_info.setText(f"{Path(self.cover.path).name}  ·  per message: "
                                 + "  ".join(f"{k} {human(caps[k])}" for k in ("ghost", "max", "high", "normal")))
@@ -380,7 +398,9 @@ class RevealTab(QWidget):
     def analyse(self):
         self.an.setEnabled(False); self.status("Running RS steganalysis…")
         t = Task(analyse, self.img.path)
-        t.sig.done.connect(self.analysed); t.sig.failed.connect(self.failed)
+        t.sig.done.connect(self.analysed)
+        t.sig.failed.connect(lambda m: (self.validate(), self.status("Analysis failed."),
+                                        QMessageBox.warning(self, "Couldn't analyse", m)))
         self.pool.start(t)
 
     def analysed(self, res: dict):
